@@ -1,47 +1,36 @@
 package com.wavy.music
 
+import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URLEncoder
+import java.net.URL
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,13 +43,25 @@ private val WavyBackground = Color(0xFF090B10)
 private val WavySurface = Color(0xFF171B25)
 private val WavyAccent = Color(0xFF8B7CFF)
 
+private data class Track(
+    val id: Long,
+    val name: String,
+    val artist: String,
+    val album: String,
+    val artwork: String,
+    val previewUrl: String,
+    val storeUrl: String
+)
+
 @Composable
 private fun WavyApp() {
-    val context = LocalContext.current
-    var selectedName by remember { mutableStateOf("Трек не выбран") }
-    var isPrepared by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var tracks by remember { mutableStateOf(emptyList<Track>()) }
+    var isSearching by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("Найди любимую музыку в интернете") }
+    var currentTrack by remember { mutableStateOf<Track?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Выбери аудиофайл на устройстве") }
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
 
     DisposableEffect(Unit) {
@@ -70,130 +71,193 @@ private fun WavyApp() {
         }
     }
 
-    val audioPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            player?.release()
-            player = null
-            isPrepared = false
-            isPlaying = false
-            selectedName = uri.lastPathSegment?.substringAfterLast('/') ?: "Аудиофайл"
-            status = "Загрузка аудио…"
+    fun searchMusic() {
+        val term = query.trim()
+        if (term.isEmpty()) {
+            message = "Введи название песни или исполнителя"
+            return
+        }
+        isSearching = true
+        message = "Ищем музыку…"
+        Thread {
             try {
-                val newPlayer = MediaPlayer()
-                player = newPlayer
-                newPlayer.setOnPreparedListener {
-                    isPrepared = true
-                    status = "Готово к воспроизведению"
+                val encoded = URLEncoder.encode(term, "UTF-8")
+                val connection = (URL("https://itunes.apple.com/search?term=$encoded&entity=song&limit=30").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15000
+                    readTimeout = 15000
+                    setRequestProperty("User-Agent", "WAVY-Android")
                 }
-                newPlayer.setOnCompletionListener {
-                    isPlaying = false
-                    status = "Воспроизведение завершено"
+                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                connection.disconnect()
+                val json = JSONObject(body)
+                val array = json.getJSONArray("results")
+                val found = buildList {
+                    for (i in 0 until array.length()) {
+                        val item = array.getJSONObject(i)
+                        val preview = item.optString("previewUrl")
+                        if (preview.isNotBlank()) {
+                            add(
+                                Track(
+                                    id = item.optLong("trackId", i.toLong()),
+                                    name = item.optString("trackName", "Без названия"),
+                                    artist = item.optString("artistName", "Неизвестный исполнитель"),
+                                    album = item.optString("collectionName", ""),
+                                    artwork = item.optString("artworkUrl100").replace("100x100", "300x300"),
+                                    previewUrl = preview,
+                                    storeUrl = item.optString("trackViewUrl")
+                                )
+                            )
+                        }
+                    }
                 }
-                newPlayer.setOnErrorListener { _, _, _ ->
-                    isPlaying = false
-                    isPrepared = false
-                    status = "Не удалось воспроизвести этот файл"
-                    true
+                Handler(Looper.getMainLooper()).post {
+                    tracks = found
+                    isSearching = false
+                    message = if (found.isEmpty()) "Ничего не найдено. Попробуй другой запрос." else "Найдено: ${found.size}. Доступны ознакомительные фрагменты."
                 }
-                newPlayer.setDataSource(context, uri)
-                newPlayer.prepareAsync()
             } catch (_: Exception) {
-                status = "Ошибка открытия аудиофайла"
-                isPrepared = false
+                Handler(Looper.getMainLooper()).post {
+                    isSearching = false
+                    message = "Не удалось выполнить поиск. Проверь интернет и попробуй ещё раз."
+                }
             }
+        }.start()
+    }
+
+    fun playTrack(track: Track) {
+        player?.release()
+        player = null
+        currentTrack = track
+        isPlaying = false
+        message = "Загружаем фрагмент…"
+        try {
+            val newPlayer = MediaPlayer()
+            player = newPlayer
+            newPlayer.setOnPreparedListener {
+                it.start()
+                isPlaying = true
+                message = "Играет ознакомительный фрагмент"
+            }
+            newPlayer.setOnCompletionListener {
+                isPlaying = false
+                message = "Фрагмент завершён"
+            }
+            newPlayer.setOnErrorListener { _, _, _ ->
+                isPlaying = false
+                message = "Не удалось воспроизвести фрагмент"
+                true
+            }
+            newPlayer.setDataSource(track.previewUrl)
+            newPlayer.prepareAsync()
+        } catch (_: Exception) {
+            message = "Ошибка запуска воспроизведения"
         }
     }
 
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = WavyBackground) {
-            Column(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("WAVY", color = Color.White, fontSize = 27.sp, fontWeight = FontWeight.Black)
-                    Spacer(Modifier.weight(1f))
-                    Text("MUSIC PLAYER", color = WavyAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Column(modifier = Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 22.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("WAVY", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Black)
+                    Spacer(Modifier.width(10.dp))
+                    Text("MUSIC", color = WavyAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
-
-                Spacer(Modifier.height(64.dp))
-                Text("ТВОЯ МУЗЫКА.", color = Color.White, fontSize = 29.sp, fontWeight = FontWeight.Bold)
-                Text("ТВОЯ ВОЛНА.", color = WavyAccent, fontSize = 29.sp, fontWeight = FontWeight.Bold)
-
-                Spacer(Modifier.height(42.dp))
-                Column(
-                    modifier = Modifier.fillMaxWidth().background(WavySurface, RoundedCornerShape(28.dp)).padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Surface(
-                        modifier = Modifier.size(190.dp),
-                        shape = RoundedCornerShape(24.dp),
-                        color = Color(0xFF27233F)
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                            Text("〰", color = WavyAccent, fontSize = 72.sp)
-                            Text("WAVY", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Black)
-                        }
-                    }
-                    Spacer(Modifier.height(24.dp))
-                    Text(selectedName, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(6.dp))
-                    Text(status, color = Color.LightGray, fontSize = 13.sp)
-                    Spacer(Modifier.height(24.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Button(
-                            onClick = {
-                                if (isPrepared) {
-                                    if (isPlaying) {
-                                        player?.pause()
-                                        isPlaying = false
-                                        status = "Пауза"
-                                    } else {
-                                        player?.start()
-                                        isPlaying = true
-                                        status = "Воспроизведение"
-                                    }
-                                }
-                            },
-                            enabled = isPrepared,
-                            colors = ButtonDefaults.buttonColors(containerColor = WavyAccent),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = null)
-                            Text(if (isPlaying) "Пауза" else "Играть")
-                        }
-                        Button(
-                            onClick = {
-                                player?.pause()
-                                player?.seekTo(0)
-                                isPlaying = false
-                                status = "Остановлено"
-                            },
-                            enabled = isPrepared,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF303544))
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = "Остановить")
-                        }
-                    }
-                }
-
                 Spacer(Modifier.height(22.dp))
-                Button(
-                    onClick = { audioPicker.launch(arrayOf("audio/*")) },
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = WavyAccent),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = null)
-                    Text("  Выбрать музыку", fontWeight = FontWeight.Bold)
+                Text("Музыка без границ.", color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.Bold)
+                Text("Ищи треки по всему каталогу.", color = Color.LightGray, fontSize = 14.sp)
+                Spacer(Modifier.height(18.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        label = { Text("Песня или исполнитель") },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            focusedBorderColor = WavyAccent,
+                            unfocusedBorderColor = Color.Gray,
+                            focusedLabelColor = WavyAccent,
+                            unfocusedLabelColor = Color.LightGray
+                        )
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = { searchMusic() },
+                        enabled = !isSearching,
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.size(54.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = WavyAccent),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Icon(Icons.Default.Search, contentDescription = "Искать")
+                    }
                 }
-                Spacer(Modifier.weight(1f))
-                Text("WAVY • VERSION 1.0", color = Color.Gray, fontSize = 11.sp)
+                Spacer(Modifier.height(12.dp))
+                if (isSearching) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = WavyAccent)
+                }
+                Text(message, color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
+                currentTrack?.let { track ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().background(WavySurface, RoundedCornerShape(16.dp)).padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AsyncImage(model = track.artwork, contentDescription = null, modifier = Modifier.size(48.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(track.name, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Text(track.artist, color = Color.LightGray, fontSize = 12.sp, maxLines = 1)
+                        }
+                        IconButton(onClick = {
+                            val p = player
+                            if (p != null) {
+                                if (isPlaying) {
+                                    p.pause()
+                                    isPlaying = false
+                                } else {
+                                    p.start()
+                                    isPlaying = true
+                                }
+                            }
+                        }) {
+                            Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Пауза или играть", tint = WavyAccent)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(tracks, key = { it.id }) { track ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .background(WavySurface, RoundedCornerShape(16.dp))
+                                .clickable { playTrack(track) }
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AsyncImage(model = track.artwork, contentDescription = "Обложка ${track.album}", modifier = Modifier.size(58.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(track.name, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                Text(track.artist, color = Color.LightGray, fontSize = 12.sp, maxLines = 1)
+                                if (track.album.isNotBlank()) Text(track.album, color = Color.Gray, fontSize = 11.sp, maxLines = 1)
+                            }
+                            Icon(Icons.Default.PlayArrow, contentDescription = "Слушать фрагмент", tint = WavyAccent)
+                        }
+                    }
+                }
+                Text(
+                    "Поиск: Apple Music/iTunes • Фрагменты до 30 секунд",
+                    color = Color.Gray,
+                    fontSize = 10.sp,
+                    modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp)
+                )
             }
         }
     }
